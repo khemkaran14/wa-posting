@@ -1,0 +1,16 @@
+{
+  "name": "wa-bulk-portal",
+  "version": "1.0.0",
+  "description": "Simple bulk WhatsApp promotions portal using the official WhatsApp Cloud API",
+  "private": true,
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/server.js",
+    "dev": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning --watch src/server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test-force-exit --test test/*.test.js"
+  },
+  "engines": { "node": ">=22.13" },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
