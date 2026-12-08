@@ -8,11 +8,27 @@ const os = require('node:os');
 const path = require('node:path');
 
 const sent = [];
+const calls = {};
 const mock = http.createServer((req, res) => {
   let body = '';
   req.on('data', d => body += d);
   req.on('end', () => {
     res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'POST' && req.url.endsWith('/111/media')) {
+      calls.media = { ct: req.headers['content-type'], body };
+      return res.end(JSON.stringify({ id: 'media123' }));
+    }
+    if (req.method === 'POST' && req.url.includes('/APPID/uploads?')) { calls.session = req.url; return res.end(JSON.stringify({ id: 'upload:abc' })); }
+    if (req.method === 'POST' && req.url.endsWith('/upload:abc')) {
+      calls.upload = { offset: req.headers.file_offset, auth: req.headers.authorization, len: body.length };
+      return res.end(JSON.stringify({ h: 'HANDLE1' }));
+    }
+    if (req.method === 'POST' && req.url.endsWith('/222/message_templates')) {
+      calls.create = JSON.parse(body);
+      calls.n = (calls.n || 8) + 1;
+      return res.end(JSON.stringify({ id: 't' + calls.n, status: 'PENDING', category: 'MARKETING' }));
+    }
+    if (req.method === 'DELETE' && req.url.includes('/222/message_templates?')) { calls.del = req.url; return res.end(JSON.stringify({ success: true })); }
     if (req.url.includes('/message_templates')) {
       return res.end(JSON.stringify({ data: [
         { id: 't1', name: 'diwali_offer', language: 'en', status: 'APPROVED', category: 'MARKETING',
@@ -125,6 +141,62 @@ test('full flow', async () => {
   const s2 = (await call('/api/settings')).data;
   const v = await fetch(`${base}/webhook?hub.mode=subscribe&hub.verify_token=${s2.verify_token}&hub.challenge=42`);
   assert.equal(await v.text(), '42');
+
+  // ---- Excel import
+  const xlsx = fs.readFileSync(path.join(__dirname, 'fixtures', 'contacts.xlsx')).toString('base64');
+  const xi = (await call('/api/contacts/import', { file_base64: xlsx, filename: 'contacts.xlsx', tags: 'excel' })).data;
+  assert.equal(xi.added + xi.updated, 3, JSON.stringify(xi));
+  assert.equal(xi.invalid, 1);
+  const ravi2 = (await call('/api/contacts?q=919876543210')).data.rows[0];
+  assert.equal(ravi2.fields.coupon, 'R10');
+  assert.ok(ravi2.tags.includes('excel'));
+  assert.match((await call('/api/contacts/import', { file_base64: 'AAAA', filename: 'old.xls' })).data.error, /xls/);
+
+  // ---- header media upload and sending with a media id
+  const png = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
+  const m = (await call('/api/media', { filename: 'offer.png', mime: 'image/png', data_base64: png })).data;
+  assert.equal(m.id, 'media123');
+  assert.match(calls.media.ct, /multipart\/form-data/);
+  assert.match(calls.media.body, /messaging_product/);
+  assert.equal((await call('/api/media', { filename: 'x.exe', mime: 'application/x-msdownload', data_base64: png })).status, 400);
+  const before = sent.length;
+  const tm = await call('/api/test-send', { phone: '9876543210', template_id: 't1', config: { media_id: 'media123', body: { 1: '{name}', 2: '5%' } } });
+  assert.equal(tm.status, 200, JSON.stringify(tm.data));
+  assert.deepEqual(sent[before].template.components[0].parameters[0], { type: 'image', image: { id: 'media123' } });
+
+  // ---- template creation
+  const bad1 = await call('/api/templates', { name: 'x', body: '{{1}} hello' });
+  assert.match(bad1.data.error, /start or end/);
+  const bad2 = await call('/api/templates', { name: 'x', body: 'Hi {{1}} and {{3}} ok' , examples: ['a', 'b'] });
+  assert.match(bad2.data.error, /without gaps/);
+  const okT = await call('/api/templates', { name: 'Diwali Offer', category: 'MARKETING', language: 'en', header: { type: 'TEXT', text: 'Sale!' },
+    body: 'Hi {{1}}, get {{2}} off today.', examples: ['Ravi', '20%'], footer: 'Reply STOP to unsubscribe',
+    buttons: [{ type: 'QUICK_REPLY', text: 'Stop promotions' }, { type: 'URL', text: 'Shop', url: 'https://s.example/{{1}}', example: 'pune' },
+      { type: 'PHONE_NUMBER', text: 'Call us', phone: '9876543210' }, { type: 'COPY_CODE', example: 'DIWALI20' }] });
+  assert.equal(okT.status, 200, JSON.stringify(okT.data));
+  assert.equal(calls.create.name, 'diwali_offer');
+  assert.deepEqual(calls.create.components[1].example, { body_text: [['Ravi', '20%']] });
+  const btns = calls.create.components[3].buttons;
+  assert.deepEqual(btns[1].example, ['https://s.example/pune']);
+  assert.equal(btns[2].phone_number, '+919876543210');
+  assert.equal((await call('/api/templates')).data.find(t => t.id === 't9').status, 'PENDING');
+
+  // media-header template needs the App ID, then uses the resumable upload handle
+  const noApp = await call('/api/templates', { name: 'img_t', body: 'Hello there', header: { type: 'IMAGE', sample: { filename: 'a.png', mime: 'image/png', data_base64: png } } });
+  assert.match(noApp.data.error, /App ID/);
+  await call('/api/settings', { app_id: 'APPID' });
+  const imgT = await call('/api/templates', { name: 'img_t', body: 'Hello there', header: { type: 'IMAGE', sample: { filename: 'a.png', mime: 'image/png', data_base64: png } } });
+  assert.equal(imgT.status, 200, JSON.stringify(imgT.data));
+  assert.equal(calls.upload.offset, '0');
+  assert.match(calls.upload.auth, /^OAuth /);
+  assert.deepEqual(calls.create.components[0], { type: 'HEADER', format: 'IMAGE', example: { header_handle: ['HANDLE1'] } });
+
+  // ---- deletes (no JSON body)
+  const dt = await call('/api/templates/t9', undefined, 'DELETE');
+  assert.equal(dt.status, 200, JSON.stringify(dt.data));
+  assert.match(calls.del, /name=diwali_offer/);
+  await call(`/api/campaigns/${c3.id}/cancel`, {});
+  assert.equal((await call(`/api/campaigns/${c3.id}`, undefined, 'DELETE')).status, 200);
 
   srv.close(); mock.close();
   setTimeout(() => process.exit(0), 100);

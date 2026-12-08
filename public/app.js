@@ -41,6 +41,12 @@ async function busy(btn, fn) {
   const old = btn.innerHTML; btn.disabled = true; btn.innerHTML = 'Working…';
   try { return await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; btn.innerHTML = old; }
 }
+const fileToBase64 = f => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(String(r.result).split(',')[1] || '');
+  r.onerror = () => rej(new Error('Could not read the file'));
+  r.readAsDataURL(f);
+});
 const statusPill = s => `<span class="pill ${esc(s)}">${esc(s)}</span>`;
 function progressBar(c) {
   const t = Math.max(1, Object.values(c).reduce((a, b) => a + b, 0));
@@ -80,12 +86,12 @@ async function showAuth(setup) {
 $('#logout').onclick = async () => { await api('/auth/logout', { body: {} }); showAuth(false); };
 
 /* ================= router ================= */
-const routes = { dashboard, contacts, templates, campaigns, campaign: campaignDetail, new: newCampaign, inbox, settings };
+const routes = { dashboard, contacts, templates, 'template-new': templateNew, campaigns, campaign: campaignDetail, new: newCampaign, inbox, settings };
 function route() {
   clearInterval(refreshTimer); refreshTimer = null;
   const [name, arg] = (location.hash.replace(/^#\/?/, '').split('?')[0] || 'dashboard').split('/');
   if (location.hash !== route.last) { detailFilter = ''; route.last = location.hash; }
-  $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.r === name || (name === 'campaign' && a.dataset.r === 'campaigns')));
+  $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.r === name || (name === 'campaign' && a.dataset.r === 'campaigns') || (name === 'template-new' && a.dataset.r === 'templates')));
   const fn = routes[name] || dashboard;
   view().innerHTML = '<div class="empty">Loading…</div>';
   Promise.resolve(fn(arg ? decodeURIComponent(arg) : undefined)).catch(e => { view().innerHTML = `<div class="alert err">${esc(e.message)}</div>`; });
@@ -208,31 +214,36 @@ async function bulkAction(action) {
 }
 function importModal() {
   modal(`<h2>Import numbers</h2>
-    <p class="muted" style="margin-top:0">Upload a <b>.csv</b> or <b>.txt</b> file, or paste numbers (one per line, optionally <code>number, name</code>).
+    <p class="muted" style="margin-top:0">Upload an <b>Excel (.xlsx)</b>, <b>.csv</b> or <b>.txt</b> file, or paste numbers (one per line, optionally <code>number, name</code>).
     Columns named <code>phone</code>/<code>mobile</code>/<code>number</code> and <code>name</code> are detected automatically; any other column (e.g. <code>city</code>, <code>coupon</code>) is saved and can be used in messages as <code>{city}</code>.
-    Excel users: <i>File → Save As → CSV</i>.</p>
-    <div class="dropzone" id="dz">Drop a CSV file here or <label style="display:inline;color:var(--blue);cursor:pointer">choose a file<input type="file" id="file" accept=".csv,.txt,text/csv,text/plain" hidden></label><div id="fname"></div></div>
+    The first sheet of an Excel file is used.</p>
+    <div class="dropzone" id="dz">Drop an Excel or CSV file here or <label style="display:inline;color:var(--blue);cursor:pointer">choose a file<input type="file" id="file" accept=".xlsx,.csv,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden></label><div id="fname"></div></div>
     <label>…or paste numbers</label><textarea id="paste" placeholder="9876543210, Ravi&#10;+91 98765 43211, Priya&#10;919876543212"></textarea>
     <div class="grid2"><div><label>Tag these contacts <span class="muted">(recommended, e.g. "diwali-list")</span></label><input id="itags" placeholder="tag1, tag2"></div>
     <div><label>Default country code <span class="muted">(for numbers without one)</span></label><input id="icc" placeholder="91"></div></div>
     <div id="ires"></div>
     <div class="modal-actions"><button data-close>Close</button><button class="primary" id="go">Import</button></div>`, async box => {
     const s = await api('/settings'); $('#icc', box).value = s.default_country_code;
-    let fileText = '';
-    const readFile = f => { const r = new FileReader(); r.onload = () => { fileText = r.result; $('#fname', box).innerHTML = `<b>${esc(f.name)}</b> — ${fmt(fileText.split(/\n/).length)} lines`; }; r.readAsText(f); };
+    let file = null;
+    const readFile = f => {
+      if (f.size > 20 * 1024 * 1024) return toast('File is larger than 20 MB – split it into smaller files', true);
+      file = f; $('#fname', box).innerHTML = `<b>${esc(f.name)}</b> — ${(f.size / 1024).toFixed(0)} KB, ready to import`;
+    };
     $('#file', box).onchange = e => e.target.files[0] && readFile(e.target.files[0]);
     const dz = $('#dz', box);
     dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
     dz.ondragleave = () => dz.classList.remove('over');
     dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); e.dataTransfer.files[0] && readFile(e.dataTransfer.files[0]); };
     $('#go', box).onclick = e => busy(e.target, async () => {
-      const text = fileText || $('#paste', box).value;
-      if (!text.trim()) throw new Error('Choose a file or paste numbers first');
-      const r = await api('/contacts/import', { body: { text, tags: $('#itags', box).value, country_code: $('#icc', box).value } });
+      const text = $('#paste', box).value;
+      if (!file && !text.trim()) throw new Error('Choose a file or paste numbers first');
+      const payload = { tags: $('#itags', box).value, country_code: $('#icc', box).value };
+      if (file) { payload.file_base64 = await fileToBase64(file); payload.filename = file.name; } else payload.text = text;
+      const r = await api('/contacts/import', { body: payload });
       $('#ires', box).innerHTML = `<div class="alert ok" style="margin-top:14px"><b>${fmt(r.added)}</b> new contacts added, <b>${fmt(r.updated)}</b> existing updated.
         ${r.duplicatesInFile ? `<br>${fmt(r.duplicatesInFile)} duplicates in the file were skipped.` : ''}</div>
         ${r.invalid ? `<div class="alert warn"><b>${fmt(r.invalid)}</b> rows had invalid numbers and were skipped, e.g. ${r.invalidSamples.slice(0, 5).map(esc).join(', ')}</div>` : ''}`;
-      fileText = ''; $('#paste', box).value = ''; $('#fname', box).innerHTML = '';
+      file = null; $('#file', box).value = ''; $('#paste', box).value = ''; $('#fname', box).innerHTML = '';
       if (location.hash.startsWith('#/contacts')) loadContacts();
     });
   });
@@ -257,18 +268,159 @@ async function templates() {
   const list = await api('/templates');
   view().innerHTML = `
     <div class="head"><h1>Message templates</h1><div class="row">
-      <a class="btn" href="https://business.facebook.com/wa/manage/message-templates/" target="_blank" rel="noopener">Create template in Meta ↗</a>
-      <button class="primary" id="sync">↻ Sync from WhatsApp</button></div></div>
-    <div class="alert info">WhatsApp only allows <b>pre-approved templates</b> for promotional messages. Create them in Meta WhatsApp Manager
-      (category <b>Marketing</b>), wait for approval (usually minutes), then click <b>Sync</b>. Use variables like <code>{{1}}</code> for personalisation.</div>
+      <button id="sync">↻ Refresh status</button>
+      <a class="btn primary" href="#/template-new">+ Create template</a></div></div>
+    <div class="alert info">WhatsApp only allows <b>pre-approved templates</b> for promotional messages. Click <b>Create template</b>, submit it,
+      and Meta usually approves it within minutes (sometimes up to 24h). Click <b>Refresh status</b> to check. Templates you made in Meta's WhatsApp Manager show up here too.</div>
     ${list.length ? `<div class="tpl-list">${list.map(t => `<div class="card tpl">
       <div class="row"><b class="grow">${esc(t.name)}</b>${statusPill(t.status)}</div>
       <small>${esc(t.category)} · ${esc(t.language)}${t.info.header ? ' · header: ' + esc(t.info.header.format.toLowerCase()) : ''}${t.info.buttons.length ? ` · ${t.info.buttons.length} button(s)` : ''}</small>
       <div class="body">${esc(t.info.body.text)}</div>
       ${t.info.unsupported.length ? `<small style="color:var(--red)">Not supported here: ${esc(t.info.unsupported.join(', '))}</small>` : ''}
-      ${t.status === 'APPROVED' && !t.info.unsupported.length ? `<a class="btn primary" href="#/new?tpl=${encodeURIComponent(t.id)}" style="align-self:flex-start">Use in campaign</a>` : ''}
-    </div>`).join('')}</div>` : '<div class="card empty">No templates yet. Make sure Settings are filled in, then click <b>Sync from WhatsApp</b>.</div>'}`;
+      <div class="row">${t.status === 'APPROVED' && !t.info.unsupported.length ? `<a class="btn primary" href="#/new?tpl=${encodeURIComponent(t.id)}">Use in campaign</a>` : ''}
+        ${t.status === 'REJECTED' ? '<small class="muted grow">Rejected by Meta – edit the wording and create it again with a new name.</small>' : '<span class="grow"></span>'}
+        <button class="small danger" data-del="${esc(t.id)}" data-name="${esc(t.name)}">Delete</button></div>
+    </div>`).join('')}</div>` : '<div class="card empty">No templates yet. Click <b>+ Create template</b> to make your first one (make sure Settings are filled in first).</div>'}`;
+  $$('[data-del]').forEach(b => b.onclick = async () => {
+    if (!await confirmBox('Delete template?', `Delete <b>${esc(b.dataset.name)}</b> from your WhatsApp account? Campaigns already sent are not affected. The same name cannot be reused for 30 days.`, 'Delete', true)) return;
+    busy(b, async () => { await api('/templates/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' }); toast('Template deleted'); templates(); });
+  });
+  if (list.some(t => t.status === 'PENDING')) refreshTimer = setInterval(async () => {
+    if (!location.hash.startsWith('#/templates')) return;
+    try { await api('/templates/sync', { body: {} }); templates(); } catch {}
+  }, 60000);
   $('#sync').onclick = e => busy(e.target, async () => { const r = await api('/templates/sync', { body: {} }); toast(`Synced ${r.count} templates`); templates(); });
+}
+
+/* ================= template builder ================= */
+const LANGS = [['en', 'English'], ['en_US', 'English (US)'], ['en_GB', 'English (UK)'], ['hi', 'Hindi'], ['mr', 'Marathi'], ['gu', 'Gujarati'],
+  ['ta', 'Tamil'], ['te', 'Telugu'], ['kn', 'Kannada'], ['ml', 'Malayalam'], ['bn', 'Bengali'], ['pa', 'Punjabi'], ['ur', 'Urdu'],
+  ['ar', 'Arabic'], ['es', 'Spanish'], ['pt_BR', 'Portuguese (BR)'], ['fr', 'French'], ['de', 'German'], ['id', 'Indonesian'], ['ms', 'Malay']];
+async function templateNew() {
+  const s = await api('/settings');
+  const st = { sample: null, samplePreview: null, buttons: [{ type: 'QUICK_REPLY', text: 'Stop promotions' }] };
+  view().innerHTML = `
+    <div class="head"><div><a href="#/templates">← Templates</a><h1>Create template</h1></div></div>
+    <div class="grid-new"><div>
+      <div class="card"><h2>Basics</h2>
+        <label>Template name <span class="muted">(lowercase, e.g. diwali_offer_2026)</span></label><input id="tname" placeholder="diwali_offer_2026">
+        <div class="grid2">
+          <div><label>Category</label><select id="tcat"><option value="MARKETING">Marketing (offers, promotions)</option><option value="UTILITY">Utility (order/account updates)</option></select></div>
+          <div><label>Language</label><select id="tlang">${LANGS.map(([c, n]) => `<option value="${c}">${n} — ${c}</option>`).join('')}</select></div>
+        </div></div>
+      <div class="card"><h2>Header <span class="muted" style="font-weight:400">(optional)</span></h2>
+        <div class="row">${['NONE', 'TEXT', 'IMAGE', 'VIDEO', 'DOCUMENT'].map(t => `<label style="font-weight:400;margin:0"><input type="radio" name="htype" value="${t}" ${t === 'NONE' ? 'checked' : ''}> ${t === 'NONE' ? 'None' : t === 'DOCUMENT' ? 'PDF' : t[0] + t.slice(1).toLowerCase()}</label>`).join('')}</div>
+        <div id="hbox"></div></div>
+      <div class="card"><h2>Message</h2>
+        <div class="row" style="margin-bottom:6px"><button type="button" class="small" id="addvar">+ Add variable</button>
+          <button type="button" class="small" data-wrap="*">Bold</button><button type="button" class="small" data-wrap="_">Italic</button>
+          <span class="muted">Variables like <code>{{1}}</code> become the customer's name, a discount, etc. when you send.</span></div>
+        <textarea id="tbody" style="min-height:150px" placeholder="Hi {{1}}, our Diwali sale is live! Get {{2}} off on everything till Sunday. Visit our store today."></textarea>
+        <small class="muted" id="bodycount">0 / 1024</small>
+        <div id="exbox"></div>
+        <label>Footer <span class="muted">(optional, small grey text)</span></label><input id="tfooter" maxlength="60" placeholder="Reply STOP to unsubscribe"></div>
+      <div class="card"><h2>Buttons <span class="muted" style="font-weight:400">(optional, up to 10)</span></h2>
+        <div id="btnbox"></div>
+        <div class="row" style="margin-top:10px"><button type="button" class="small" data-add="QUICK_REPLY">+ Quick reply</button><button type="button" class="small" data-add="URL">+ Website link</button>
+          <button type="button" class="small" data-add="PHONE_NUMBER">+ Call number</button><button type="button" class="small" data-add="COPY_CODE">+ Copy coupon code</button></div>
+        <small class="muted">Tip: keep the "Stop promotions" button — customers who tap it are opted out automatically, which protects your number's quality rating.</small></div>
+      <div class="card"><div class="row"><span class="muted grow">Meta reviews every template, usually within minutes.</span><button class="primary" id="submit">Submit for approval</button></div></div>
+    </div>
+    <div style="position:sticky;top:20px"><div class="card"><h2>Preview</h2><div class="phone" id="tprev"></div></div>
+      <div class="card"><h3>Tips for quick approval</h3><ul style="margin:0;padding-left:18px" class="muted">
+        <li>Say clearly who you are and what the offer is.</li><li>Don't start or end the message with a variable.</li>
+        <li>Give realistic examples for every variable.</li><li>Avoid ALL CAPS, too many emojis and misleading claims.</li></ul></div></div></div>`;
+
+  const varsInBody = () => [...new Set([...$('#tbody').value.matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map(m => +m[1]))].sort((a, b) => a - b);
+  function renderHeader() {
+    const t = $('input[name=htype]:checked').value; const hb = $('#hbox');
+    st.sample = null; st.samplePreview = null;
+    if (t === 'TEXT') hb.innerHTML = '<label>Header text</label><input id="htext" maxlength="60" placeholder="🪔 Diwali Mega Sale">';
+    else if (t === 'NONE') hb.innerHTML = '';
+    else {
+      const accept = { IMAGE: 'image/jpeg,image/png', VIDEO: 'video/mp4', DOCUMENT: 'application/pdf' }[t];
+      hb.innerHTML = `${s.app_id ? '' : '<div class="alert warn" style="margin-top:12px">Add your <b>App ID</b> in <a href="#/settings">Settings</a> to create templates with a media header.</div>'}
+        <label>Sample ${t === 'DOCUMENT' ? 'PDF' : t.toLowerCase()} for Meta's review <span class="muted">(you can send a different one in each campaign)</span></label>
+        <div class="row"><label class="btn" style="margin:0;font-weight:400">Choose file<input type="file" id="hfile" accept="${accept}" hidden></label><span id="hfname" class="muted">No file chosen</span></div>`;
+      $('#hfile').onchange = async e => {
+        const f = e.target.files[0]; if (!f) return;
+        st.sample = { filename: f.name, mime: f.type, data_base64: await fileToBase64(f) };
+        st.samplePreview = f.type.startsWith('image/') ? URL.createObjectURL(f) : null;
+        $('#hfname').textContent = f.name; preview();
+      };
+    }
+    $$('#hbox input').forEach(i => i.oninput = preview);
+    preview();
+  }
+  function renderExamples() {
+    const vars = varsInBody(); const old = $$('#exbox input').map(i => i.value);
+    $('#exbox').innerHTML = vars.length ? '<label>Example values for Meta\'s review</label>' + vars.map((v, i) =>
+      `<div class="field-inline" style="margin-bottom:6px"><code style="padding:8px">{{${v}}}</code><input class="ex" placeholder="${i === 0 ? 'e.g. Ravi' : 'e.g. 20%'}" value="${esc(old[i] || '')}"></div>`).join('') : '';
+    $$('#exbox input').forEach(i => i.oninput = preview);
+  }
+  function renderButtons() {
+    $('#btnbox').innerHTML = st.buttons.map((b, i) => `<div class="row" style="margin-bottom:8px;align-items:flex-start">
+      <span class="pill" style="margin-top:8px;min-width:96px;text-align:center">${{ QUICK_REPLY: 'Quick reply', URL: 'Link', PHONE_NUMBER: 'Call', COPY_CODE: 'Coupon' }[b.type]}</span>
+      ${b.type === 'COPY_CODE' ? `<input class="grow" data-i="${i}" data-f="example" maxlength="15" placeholder="Example code, e.g. DIWALI20" value="${esc(b.example || '')}" style="flex:1">`
+        : `<input data-i="${i}" data-f="text" maxlength="25" placeholder="Button text" value="${esc(b.text || '')}" style="flex:1">`}
+      ${b.type === 'URL' ? `<input data-i="${i}" data-f="url" placeholder="https://yourshop.com/offers" value="${esc(b.url || '')}" style="flex:2" title="Add {{1}} at the end to personalise the link per customer">` : ''}
+      ${b.type === 'URL' && (b.url || '').includes('{{1}}') ? `<input data-i="${i}" data-f="example" placeholder="Example ending" value="${esc(b.example || '')}" style="flex:1">` : ''}
+      ${b.type === 'PHONE_NUMBER' ? `<input data-i="${i}" data-f="phone" placeholder="+91 98765 43210" value="${esc(b.phone || '')}" style="flex:1">` : ''}
+      <button type="button" class="small danger" data-rm="${i}" style="margin-top:4px">✕</button></div>`).join('') || '<small class="muted">No buttons.</small>';
+    $$('#btnbox input').forEach(inp => inp.oninput = () => {
+      const b = st.buttons[inp.dataset.i]; const hadVar = (b.url || '').includes('{{1}}');
+      b[inp.dataset.f] = inp.value;
+      if (inp.dataset.f === 'url' && hadVar !== inp.value.includes('{{1}}')) { renderButtons(); $(`#btnbox [data-i="${inp.dataset.i}"][data-f=url]`).focus(); }
+      preview();
+    });
+    $$('[data-rm]').forEach(x => x.onclick = () => { st.buttons.splice(+x.dataset.rm, 1); renderButtons(); });
+    preview();
+  }
+  function preview() {
+    const ht = $('input[name=htype]:checked').value; const ex = $$('#exbox .ex').map(i => i.value);
+    const vars = varsInBody();
+    let body = esc($('#tbody').value).replace(/\{\{\s*(\d+)\s*\}\}/g, (m, n) => `<b>${esc(ex[vars.indexOf(+n)] || m)}</b>`)
+      .replace(/\*([^*\n]+)\*/g, '<b>$1</b>').replace(/_([^_\n]+)_/g, '<i>$1</i>');
+    let h = '<div class="bubble">';
+    if (ht === 'TEXT') h += `<div class="hdr">${esc($('#htext')?.value || '')}</div>`;
+    else if (ht !== 'NONE') h += st.samplePreview ? `<div class="media" style="background-image:url('${st.samplePreview}')"></div>` : `<div class="media">${ht === 'DOCUMENT' ? 'PDF' : ht.toLowerCase()}</div>`;
+    h += (body || '<span class="muted">Your message…</span>');
+    if ($('#tfooter').value) h += `<div class="ftr">${esc($('#tfooter').value)}</div>`;
+    h += '</div>' + st.buttons.map(b => `<div class="bubble-btn">${esc(b.type === 'COPY_CODE' ? 'Copy offer code' : b.text || '…')}</div>`).join('');
+    $('#tprev').innerHTML = h;
+    $('#bodycount').textContent = `${$('#tbody').value.length} / 1024`;
+  }
+  $$('input[name=htype]').forEach(r => r.onchange = renderHeader);
+  $('#tbody').oninput = () => { if ($$('#exbox .ex').length !== varsInBody().length) renderExamples(); preview(); };
+  $('#tfooter').oninput = preview;
+  $('#tname').oninput = e => { const p = e.target.selectionStart; e.target.value = e.target.value.toLowerCase().replace(/[\s-]+/g, '_').replace(/[^a-z0-9_]/g, ''); e.target.setSelectionRange(p, p); };
+  $('#addvar').onclick = () => {
+    const ta = $('#tbody'); const n = (varsInBody().slice(-1)[0] || 0) + 1; const pos = ta.selectionStart ?? ta.value.length;
+    ta.value = ta.value.slice(0, pos) + `{{${n}}}` + ta.value.slice(ta.selectionEnd ?? pos); ta.focus(); ta.dispatchEvent(new Event('input'));
+  };
+  $$('[data-wrap]').forEach(b => b.onclick = () => {
+    const ta = $('#tbody'), w = b.dataset.wrap, a = ta.selectionStart, z = ta.selectionEnd;
+    ta.value = ta.value.slice(0, a) + w + (ta.value.slice(a, z) || 'text') + w + ta.value.slice(z); ta.focus(); ta.dispatchEvent(new Event('input'));
+  });
+  $$('[data-add]').forEach(b => b.onclick = () => {
+    if (st.buttons.length >= 10) return toast('Maximum 10 buttons', true);
+    const t = b.dataset.add;
+    if (t !== 'QUICK_REPLY' && st.buttons.some(x => x.type === t) && t !== 'URL') return toast('Only one button of this type', true);
+    if (t === 'URL' && st.buttons.filter(x => x.type === 'URL').length >= 2) return toast('Maximum 2 link buttons', true);
+    st.buttons.push({ type: t, text: t === 'URL' ? 'Shop now' : t === 'PHONE_NUMBER' ? 'Call us' : '' }); renderButtons();
+  });
+  $('#submit').onclick = e => busy(e.target, async () => {
+    const ht = $('input[name=htype]:checked').value;
+    const header = ht === 'NONE' ? { type: 'NONE' } : ht === 'TEXT' ? { type: 'TEXT', text: $('#htext').value } : { type: ht, sample: st.sample };
+    if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(ht) && !st.sample) throw new Error('Choose a sample file for the header');
+    const r = await api('/templates', { body: {
+      name: $('#tname').value, category: $('#tcat').value, language: $('#tlang').value, header,
+      body: $('#tbody').value, examples: $$('#exbox .ex').map(i => i.value), footer: $('#tfooter').value, buttons: st.buttons,
+    } });
+    toast(`Template "${r.name}" submitted — status: ${r.status}`);
+    go('#/templates');
+  });
+  renderHeader(); renderButtons(); renderExamples();
 }
 
 /* ================= new campaign ================= */
@@ -326,7 +478,15 @@ async function newCampaign() {
     const t = tplById($('#tpl').value); const info = t.info; const cfg = st.config;
     let h = '';
     if (info.header && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(info.header.format)) {
-      h += `<label>Header ${info.header.format.toLowerCase()} link <span class="muted">(public https URL)</span></label><input data-k="media_link" value="${esc(cfg.media_link || '')}" placeholder="https://example.com/offer.jpg">`;
+      const kind = info.header.format.toLowerCase();
+      const accept = { IMAGE: 'image/jpeg,image/png', VIDEO: 'video/mp4', DOCUMENT: 'application/pdf' }[info.header.format];
+      const limits = { IMAGE: 'JPG/PNG, max 5 MB', VIDEO: 'MP4, max 16 MB', DOCUMENT: 'PDF, max 20 MB' }[info.header.format];
+      h += `<label>Header ${kind} <span class="muted">(${limits})</span></label>
+        <div class="row"><label class="btn" style="margin:0;font-weight:400">Upload ${kind}<input type="file" id="mediafile" accept="${accept}" hidden></label>
+        <span id="mediastatus" class="muted">${cfg.media_id ? '✓ ' + esc(cfg.media_name || 'file uploaded') : 'No file yet'}</span></div>
+        <input type="hidden" data-k="media_id" value="${esc(cfg.media_id || '')}"><input type="hidden" data-k="media_name" value="${esc(cfg.media_name || '')}">
+        <details style="margin-top:6px" ${cfg.media_link ? 'open' : ''}><summary class="muted" style="cursor:pointer">…or use a public link instead</summary>
+        <input data-k="media_link" value="${esc(cfg.media_link || '')}" placeholder="https://example.com/offer.jpg" style="margin-top:6px"></details>`;
       if (info.header.format === 'DOCUMENT') h += `<label>File name shown to customer</label><input data-k="media_filename" value="${esc(cfg.media_filename || '')}" placeholder="Catalogue.pdf">`;
     }
     (info.header?.vars || []).forEach(v => { h += `<label>Header variable {{${esc(v)}}}</label><input data-sec="header" data-v="${esc(v)}" id="h_${esc(v)}" value="${esc(cfg.header?.[v] ?? '')}">${tokenChips('h_' + v)}`; });
@@ -337,13 +497,30 @@ async function newCampaign() {
     if (!h) h = '<p class="muted">This template has no variables — the same message goes to everyone.</p>';
     else h = '<p class="muted" style="margin-bottom:0">Type fixed text, or click a field to personalise. Empty values become "' + esc(stats.fallbackName || 'Customer') + '".</p>' + h;
     $('#vars').innerHTML = h;
-    $$('#vars input').forEach(i => i.oninput = () => { readVars(); renderPreview(); });
+    $$('#vars input[data-k], #vars input[data-sec]').forEach(i => i.oninput = () => {
+      if (i.dataset.k === 'media_link' && i.value.trim()) { $('[data-k=media_id]').value = ''; $('[data-k=media_name]').value = ''; st.previewUrl = null; $('#mediastatus').textContent = 'Using link'; }
+      readVars(); renderPreview();
+    });
+    const mf = $('#mediafile');
+    if (mf) mf.onchange = async () => {
+      const f = mf.files[0]; if (!f) return;
+      $('#mediastatus').textContent = 'Uploading to WhatsApp…';
+      try {
+        const r = await api('/media', { body: { filename: f.name, mime: f.type, data_base64: await fileToBase64(f) } });
+        $('[data-k=media_id]').value = r.id; $('[data-k=media_name]').value = f.name;
+        if (f.type.startsWith('image/')) st.previewUrl = URL.createObjectURL(f);
+        const fn = $('[data-k=media_filename]'); if (fn && !fn.value) fn.value = f.name;
+        $('#mediastatus').innerHTML = '✓ ' + esc(f.name);
+        readVars(); renderPreview();
+      } catch (e) { $('#mediastatus').textContent = 'Upload failed'; toast(e.message, true); }
+      mf.value = '';
+    };
     $$('#vars .chip').forEach(c => c.onclick = () => { const i = $('#' + c.dataset.target); i.value += `{${c.dataset.tok}}`; i.dispatchEvent(new Event('input')); i.focus(); });
     readVars(); renderPreview();
   }
   function readVars() {
     const cfg = { header: {}, body: {}, buttons: {} };
-    $$('#vars input').forEach(i => { if (i.dataset.k) cfg[i.dataset.k] = i.value.trim(); else cfg[i.dataset.sec][i.dataset.v] = i.value; });
+    $$('#vars input[data-k], #vars input[data-sec]').forEach(i => { if (i.dataset.k) cfg[i.dataset.k] = i.value.trim(); else cfg[i.dataset.sec][i.dataset.v] = i.value; });
     st.config = cfg;
   }
   const sample = { name: 'Ravi Kumar', first_name: 'Ravi', phone: '919876543210' };
@@ -354,7 +531,8 @@ async function newCampaign() {
     let h = '<div class="bubble">';
     if (info.header) {
       if (info.header.format === 'TEXT') h += `<div class="hdr">${sub(info.header.text, 'header')}</div>`;
-      else if (info.header.format === 'IMAGE' && cfg.media_link) h += `<div class="media" style="background-image:url('${esc(cfg.media_link).replace(/'/g, '%27')}')"></div>`;
+      else if (info.header.format === 'IMAGE' && (st.previewUrl || cfg.media_link)) h += `<div class="media" style="background-image:url('${esc(cfg.media_id && st.previewUrl ? st.previewUrl : cfg.media_link || st.previewUrl).replace(/'/g, '%27')}')"></div>`;
+      else if (cfg.media_id) h += `<div class="media">📎 ${esc(cfg.media_name || info.header.format.toLowerCase())}</div>`;
       else h += `<div class="media">${esc(info.header.format.toLowerCase())}</div>`;
     }
     h += sub(info.body.text, 'body').replace(/\*([^*\n]+)\*/g, '<b>$1</b>').replace(/_([^_\n]+)_/g, '<i>$1</i>');
@@ -374,7 +552,7 @@ async function newCampaign() {
       catch (e) { st.count = 0; $('#audcount').textContent = e.message; }
     }, 200);
   }
-  $('#tpl').onchange = () => { st.config = { header: {}, body: {}, buttons: {} }; renderVars(); };
+  $('#tpl').onchange = () => { st.config = { header: {}, body: {}, buttons: {} }; st.previewUrl = null; renderVars(); };
   $$('input[name=aud], .inc, .exc').forEach(i => i.onchange = countAudience);
   $$('input[name=when]').forEach(i => i.onchange = () => { $('#sched').disabled = $('input[name=when]:checked').value !== 'later'; });
   $('#testbtn').onclick = e => busy(e.target, async () => {
@@ -500,6 +678,8 @@ async function settings() {
       </div>
       <label>Access token ${s.access_token_set ? '<span class="pill green">saved</span>' : ''}</label><input name="access_token" value="${esc(s.access_token)}" placeholder="EAAG…" autocomplete="off">
       <div class="grid2">
+        <div><label>App ID <span class="muted">(needed only to create templates with an image/video/PDF header)</span></label><input name="app_id" value="${esc(s.app_id)}" placeholder="App ID from App settings → Basic"></div>
+        <div></div>
         <div><label>App secret <span class="muted">(recommended — verifies webhooks really come from Meta)</span> ${s.app_secret_set ? '<span class="pill green">saved</span>' : ''}</label><input name="app_secret" value="${esc(s.app_secret)}" autocomplete="off"></div>
         <div><label>Graph API version</label><input name="api_version" value="${esc(s.api_version)}"></div>
       </div>

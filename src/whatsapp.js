@@ -52,6 +52,61 @@ async function sendTemplate(to, name, language, components) {
   return r.messages?.[0]?.id;
 }
 
+function graphBase() {
+  return `${process.env.WA_GRAPH_BASE || 'https://graph.facebook.com'}/${creds().version}`;
+}
+
+async function rawFetch(url, init) {
+  let res, data;
+  try {
+    res = await fetch(url, { ...init, signal: AbortSignal.timeout(120000) });
+    data = await res.json().catch(() => ({}));
+  } catch (e) {
+    throw new WAError('Network error contacting WhatsApp: ' + e.message, { code: 'NETWORK', retryable: true });
+  }
+  if (!res.ok || data.error) {
+    const err = data.error || {};
+    throw new WAError([err.error_user_title, err.error_user_msg || err.message || `HTTP ${res.status}`].filter(Boolean).join(' – '),
+      { code: err.code, subcode: err.error_subcode, httpStatus: res.status });
+  }
+  return data;
+}
+
+/** Upload a file to WhatsApp's media store; returns a media id usable in messages (valid ~30 days). */
+async function uploadMedia(buf, mime, filename) {
+  const c = creds();
+  if (!c.token || !c.phoneId) throw new WAError('Set your WhatsApp credentials in Settings first.', { code: 'NO_CREDS' });
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('type', mime);
+  form.append('file', new Blob([buf], { type: mime }), filename);
+  const r = await rawFetch(`${graphBase()}/${c.phoneId}/media`, { method: 'POST', headers: { Authorization: `Bearer ${c.token}` }, body: form });
+  return r.id;
+}
+
+/** Upload a sample header file for template review (Resumable Upload API); returns the header handle. */
+async function uploadSampleForTemplate(buf, mime, filename) {
+  const c = creds();
+  const appId = getSetting('app_id');
+  const q = new URLSearchParams({ file_name: filename, file_length: String(buf.length), file_type: mime });
+  const session = await rawFetch(`${graphBase()}/${appId}/uploads?${q}`, { method: 'POST', headers: { Authorization: `Bearer ${c.token}` } });
+  const r = await rawFetch(`${graphBase()}/${session.id}`, {
+    method: 'POST', headers: { Authorization: `OAuth ${c.token}`, file_offset: '0', 'Content-Type': mime }, body: buf,
+  });
+  return r.h;
+}
+
+async function createTemplate(tpl) {
+  const { wabaId } = creds();
+  if (!wabaId) throw new WAError('WhatsApp Business Account ID is not set (Settings page).');
+  return graph('POST', `${wabaId}/message_templates`, { ...tpl, parameter_format: 'POSITIONAL' });
+}
+
+async function deleteTemplate(name, id) {
+  const { wabaId } = creds();
+  return graph('DELETE', `${wabaId}/message_templates?${new URLSearchParams({ name, hsm_id: id })}`);
+}
+
 async function sendText(to, text) {
   const { phoneId } = creds();
   const r = await graph('POST', `${phoneId}/messages`, {
@@ -169,7 +224,7 @@ function buildComponents(tpl, config, contact, fallback) {
       comps.push({ type: 'header', parameters: info.header.vars.map(v => param(v, fillTokens(cfg.header?.[v], contact, fallback))) });
     } else if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(fmt)) {
       const t = fmt.toLowerCase();
-      const media = { link: cfg.media_link };
+      const media = cfg.media_id ? { id: cfg.media_id } : { link: cfg.media_link };
       if (t === 'document' && cfg.media_filename) media.filename = cfg.media_filename;
       comps.push({ type: 'header', parameters: [{ type: t, [t]: media }] });
     }
@@ -191,12 +246,12 @@ function validateConfig(tpl, config) {
   const info = analyzeTemplate(tpl);
   const errs = [];
   if (info.unsupported.length) errs.push('This template uses features the portal does not support yet: ' + info.unsupported.join(', '));
-  if (info.header && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(info.header.format) && !/^https?:\/\//i.test(config?.media_link || ''))
-    errs.push(`This template needs a public ${info.header.format.toLowerCase()} link (https://...) for the header.`);
+  if (info.header && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(info.header.format) && !config?.media_id && !/^https?:\/\//i.test(config?.media_link || ''))
+    errs.push(`This template needs a header ${info.header.format.toLowerCase()} – upload one (or paste a public https link).`);
   return errs;
 }
 
 module.exports = {
-  WAError, sendTemplate, sendText, listTemplates, phoneInfo,
+  WAError, sendTemplate, sendText, listTemplates, phoneInfo, uploadMedia, uploadSampleForTemplate, createTemplate, deleteTemplate,
   RETRYABLE, FATAL, friendly, analyzeTemplate, buildComponents, fillTokens, validateConfig,
 };

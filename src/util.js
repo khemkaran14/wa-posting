@@ -56,8 +56,8 @@ const PHONE_HDR = /^(phone|mobile|number|whatsapp|wa|contact|msisdn|cell|tel)/i;
 const NAME_HDR = /^(name|full.?name|customer|first.?name|contact.?name)/i;
 
 /** Turn CSV/pasted text into [{phone, name, fields}] using header detection. */
-function rowsToContacts(text, defaultCC) {
-  const rows = parseCSV(text).map(r => {
+function rowsToContacts(input, defaultCC) {
+  const rows = (Array.isArray(input) ? input.map(r => r.map(v => String(v ?? '').trim())) : parseCSV(input)).map(r => {
     // "9876543210 Ravi Kumar" or "Ravi Kumar 9876543210" pasted without a comma
     if (r.length !== 1) return r;
     let m = r[0].match(/^(\+?[\d\s\-().]{7,}?)\s+([^\d+].*)$/);

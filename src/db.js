@@ -120,7 +120,7 @@ function setSetting(key, value) {
     .run(key, value == null ? '' : String(value));
 }
 function allSettings() {
-  const keys = ['phone_number_id', 'access_token', 'waba_id', 'app_secret', 'verify_token', 'api_version',
+  const keys = ['phone_number_id', 'access_token', 'waba_id', 'app_id', 'app_secret', 'verify_token', 'api_version',
     ...Object.keys(DEFAULTS)];
   const out = {};
   for (const k of new Set(keys)) out[k] = getSetting(k);

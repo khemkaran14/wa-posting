@@ -13,9 +13,9 @@ A simple, clean portal for sending **promotional WhatsApp messages to thousands 
 | Area | What you get |
 |---|---|
 | **Login** | Single admin password (created on first visit, or set via `.env`), 14-day session, brute-force throttling |
-| **Contacts** | Import CSV/TXT or paste numbers · auto-detects phone/name columns · extra columns (city, coupon…) saved for personalisation · auto-adds country code · removes duplicates · reports invalid numbers · tags/lists · search & filter · bulk tag / opt-out / delete · export CSV |
-| **Templates** | One-click sync of your templates from Meta · shows approval status · preview · supports text/image/video/document headers, body variables (`{{1}}` and named `{{name}}`), URL buttons, copy-coupon-code buttons, quick replies |
-| **Campaigns** | Pick template → fill variables (fixed text or per-customer `{name}`, `{first_name}`, `{city}`…) → live WhatsApp-style preview → send a test to yourself → pick audience (all, or by tags, with exclusions) → send now or schedule |
+| **Contacts** | Import **Excel (.xlsx)**, CSV or TXT, or paste numbers · auto-detects phone/name columns · extra columns (city, coupon…) saved for personalisation · auto-adds country code · removes duplicates · reports invalid numbers · tags/lists · search & filter · bulk tag / opt-out / delete · export CSV |
+| **Templates** | **Create templates right inside the portal** (header text/image/video/PDF, message with variables, footer, quick-reply / link / call / coupon buttons, live preview) and submit them to Meta for approval · status auto-refreshes while pending · delete templates · one-click sync of templates made in Meta · supports text/image/video/document headers, body variables (`{{1}}` and named `{{name}}`), URL buttons, copy-coupon-code buttons, quick replies |
+| **Campaigns** | Pick template → **upload the header image/video/PDF straight from your computer** (or paste a link) → fill variables (fixed text or per-customer `{name}`, `{first_name}`, `{city}`…) → live WhatsApp-style preview → send a test to yourself → pick audience (all, or by tags, with exclusions) → send now or schedule |
 | **Sending engine** | Background queue · configurable speed (1–80 msg/sec) · daily cap matching your Meta tier · automatic retry with back-off on rate limits / network errors · auto-pause on account problems (expired token, payment issue, template paused) or 25 failures in a row · pause / resume / cancel · retry failed · survives restarts without double-sending |
 | **Reports** | Live progress: queued → sent → delivered → read / failed · delivery & read rates · plain-English failure reasons grouped by cause · per-number log · CSV export (all or by status) · dashboard with 24h and all-time stats |
 | **Opt-out compliance** | Customer replies STOP / UNSUBSCRIBE / "Stop promotions" button → automatically opted out and removed from pending sends · START re-subscribes · keywords editable · opted-out contacts are never messaged |
@@ -41,9 +41,9 @@ A simple, clean portal for sending **promotional WhatsApp messages to thousands 
    **Assign assets** (your app + WhatsApp account, full control) → **Generate token** with permissions
    `whatsapp_business_messaging` and `whatsapp_business_management`. (The temporary token on API Setup expires in 24h.)
 4. Add a **payment method** in WhatsApp Manager (needed for marketing messages).
-5. **App settings → Basic → App secret**: copy it (used to verify webhooks).
-6. Create a template in **WhatsApp Manager → Message templates** (category *Marketing*). Tip: add a
-   quick-reply button "Stop promotions" so customers can opt out with one tap.
+5. **App settings → Basic**: copy the **App ID** (needed to create templates with an image/video/PDF header)
+   and the **App secret** (used to verify webhooks).
+6. That's it on the Meta side. Create your promotional templates inside the portal (**Templates → Create template**).
 
 ## 2. Run locally (to try it)
 
@@ -105,6 +105,7 @@ src/worker.js     sending queue (rate limit, retries, daily cap, scheduling)
 src/whatsapp.js   Cloud API client, template variable builder, error explanations
 src/db.js         SQLite schema + settings
 src/util.js       phone normalisation, CSV parsing
+src/xlsx.js       built-in Excel (.xlsx) reader (no extra dependencies)
 public/           the web interface (index.html, app.js, style.css)
 test/             end-to-end test against a fake WhatsApp API  (npm test)
 deploy/           nginx config, backup script

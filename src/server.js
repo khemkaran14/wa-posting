@@ -3,6 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const { db, tx, now, getSetting, setSetting, allSettings } = require('./db');
+const { readXlsx } = require('./xlsx');
 const { rowsToContacts, cleanTags, tagsToDb, tagsFromDb, toCSV, normalizePhone } = require('./util');
 const wa = require('./whatsapp');
 const worker = require('./worker');
@@ -10,7 +11,7 @@ const worker = require('./worker');
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use(express.json({ limit: '25mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
+app.use(express.json({ limit: '30mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -96,7 +97,7 @@ app.post('/api/auth/logout', (req, res) => {
 // Everything below /api needs login. Mutating calls must be JSON (blocks cross-site form posts).
 app.use('/api', (req, res, next) => {
   if (!isLoggedIn(req)) return res.status(401).json({ error: 'Not logged in' });
-  if (!['GET', 'HEAD'].includes(req.method) && !req.is('application/json'))
+  if (!['GET', 'HEAD', 'DELETE'].includes(req.method) && !req.is('application/json'))
     return res.status(415).json({ error: 'JSON required' });
   next();
 });
@@ -119,7 +120,7 @@ app.get('/api/settings', (req, res) => {
   res.json(s);
 });
 app.post('/api/settings', ah((req, res) => {
-  const editable = ['phone_number_id', 'access_token', 'waba_id', 'app_secret', 'verify_token', 'api_version',
+  const editable = ['phone_number_id', 'access_token', 'waba_id', 'app_id', 'app_secret', 'verify_token', 'api_version',
     'default_country_code', 'send_rate', 'daily_limit', 'fallback_name', 'optout_keywords', 'optin_keywords'];
   for (const k of editable) {
     if (!(k in req.body)) continue;
@@ -237,7 +238,14 @@ function upsertContacts(list, tags, overwriteNames = true) {
 app.post('/api/contacts/import', ah((req, res) => {
   const cc = req.body.country_code ?? getSetting('default_country_code');
   const tags = cleanTags(req.body.tags);
-  const { contacts, invalid, duplicates } = rowsToContacts(req.body.text || '', cc);
+  let input = req.body.text || '';
+  if (req.body.file_base64) {
+    const buf = Buffer.from(String(req.body.file_base64), 'base64');
+    if (/\.xlsx$/i.test(req.body.filename || '') || buf.subarray(0, 2).toString() === 'PK') input = readXlsx(buf);
+    else if (/\.xls$/i.test(req.body.filename || '')) throw new Error('Old .xls files are not supported – open it in Excel and save as .xlsx or .csv');
+    else input = buf.toString('utf8');
+  }
+  const { contacts, invalid, duplicates } = rowsToContacts(input, cc);
   if (!contacts.length) throw new Error(invalid.length ? `No valid numbers found (${invalid.length} invalid). Example: ${invalid[0]}` : 'Nothing to import');
   const r = upsertContacts(contacts, tags, true);
   res.json({ ...r, invalid: invalid.length, invalidSamples: invalid.slice(0, 20), duplicatesInFile: duplicates });
@@ -316,6 +324,119 @@ app.post('/api/templates/sync', ah(async (req, res) => {
     for (const x of list) ins.run(x.id, x.name, x.language, x.category || '', x.status || '', x.parameter_format || 'POSITIONAL', JSON.stringify(x.components || []), t);
   });
   res.json({ ok: true, count: list.length });
+}));
+
+const MEDIA_RULES = {
+  'image/jpeg': { kind: 'IMAGE', max: 5 }, 'image/png': { kind: 'IMAGE', max: 5 },
+  'video/mp4': { kind: 'VIDEO', max: 16 }, 'video/3gpp': { kind: 'VIDEO', max: 16 },
+  'application/pdf': { kind: 'DOCUMENT', max: 20 },
+};
+function decodeUpload(body) {
+  const mime = String(body.mime || '').toLowerCase();
+  const rule = MEDIA_RULES[mime];
+  if (!rule) throw new Error('Unsupported file type. Use JPG/PNG images, MP4 videos or PDF documents.');
+  const buf = Buffer.from(String(body.data_base64 || ''), 'base64');
+  if (!buf.length) throw new Error('Empty file');
+  if (buf.length > rule.max * 1024 * 1024) throw new Error(`File is too large – WhatsApp allows up to ${rule.max} MB for this type`);
+  const filename = String(body.filename || 'file').replace(/[^\w.\- ]+/g, '_').slice(0, 100);
+  return { buf, mime, filename, kind: rule.kind };
+}
+
+// Upload a header image/video/PDF for a campaign (stored by WhatsApp; no public URL needed)
+app.post('/api/media', ah(async (req, res) => {
+  const f = decodeUpload(req.body);
+  try {
+    const id = await wa.uploadMedia(f.buf, f.mime, f.filename);
+    res.json({ ok: true, id, kind: f.kind, filename: f.filename });
+  } catch (e) { throw new Error(wa.friendly(e.code, e.message)); }
+}));
+
+// Create a template and submit it to Meta for approval
+app.post('/api/templates', ah(async (req, res) => {
+  const b = req.body;
+  const name = String(b.name || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!/^[a-z0-9_]{1,512}$/.test(name)) throw new Error('Template name may only contain lowercase letters, numbers and underscores');
+  const body = String(b.body || '').trim();
+  if (!body) throw new Error('Message text is required');
+  if (body.length > 1024) throw new Error('Message text must be 1024 characters or less');
+  const vars = [...new Set([...body.matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map(m => Number(m[1])))].sort((x, y) => x - y);
+  if (vars.some((v, i) => v !== i + 1)) throw new Error('Variables must be numbered {{1}}, {{2}}, {{3}}… without gaps');
+  if (/^\s*\{\{/.test(body) || /\}\}\s*$/.test(body)) throw new Error('The message cannot start or end with a variable – add some text before/after it');
+  const examples = (b.examples || []).map(x => String(x || '').trim());
+  if (vars.length && (examples.length < vars.length || examples.slice(0, vars.length).some(x => !x)))
+    throw new Error('Give an example value for every variable (Meta needs them to review the template)');
+
+  const components = [];
+  const header = b.header || { type: 'NONE' };
+  if (header.type === 'TEXT') {
+    const t = String(header.text || '').trim();
+    if (!t) throw new Error('Header text is empty');
+    if (t.length > 60) throw new Error('Header text must be 60 characters or less');
+    if (/\{\{/.test(t)) throw new Error('Variables are not supported in the header here – put them in the message text');
+    components.push({ type: 'HEADER', format: 'TEXT', text: t });
+  } else if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(header.type)) {
+    if (!getSetting('app_id')) throw new Error('To create templates with an image/video/document header, add your Meta App ID in Settings first');
+    const f = decodeUpload(header.sample || {});
+    if (f.kind !== header.type) throw new Error(`The sample file must be a ${header.type.toLowerCase()}`);
+    let handle;
+    try { handle = await wa.uploadSampleForTemplate(f.buf, f.mime, f.filename); }
+    catch (e) { throw new Error('Could not upload the sample file: ' + wa.friendly(e.code, e.message)); }
+    components.push({ type: 'HEADER', format: header.type, example: { header_handle: [handle] } });
+  }
+  const bodyComp = { type: 'BODY', text: body };
+  if (vars.length) bodyComp.example = { body_text: [examples.slice(0, vars.length)] };
+  components.push(bodyComp);
+  const footer = String(b.footer || '').trim();
+  if (footer) {
+    if (footer.length > 60) throw new Error('Footer must be 60 characters or less');
+    components.push({ type: 'FOOTER', text: footer });
+  }
+  const buttons = [];
+  for (const btn of b.buttons || []) {
+    const text = String(btn.text || '').trim();
+    if (!text) continue;
+    if (text.length > 25) throw new Error(`Button text "${text}" is longer than 25 characters`);
+    if (btn.type === 'QUICK_REPLY') buttons.push({ type: 'QUICK_REPLY', text });
+    else if (btn.type === 'URL') {
+      let url = String(btn.url || '').trim();
+      if (!/^https?:\/\/\S+$/i.test(url.replace('{{1}}', 'x'))) throw new Error(`Button "${text}": enter a full link starting with https://`);
+      const o = { type: 'URL', text, url };
+      if (url.includes('{{1}}')) {
+        if (!url.endsWith('{{1}}')) throw new Error('A link variable {{1}} can only be at the end of the URL');
+        if (!btn.example) throw new Error(`Button "${text}": give an example for the link ending`);
+        o.example = [url.replace('{{1}}', String(btn.example).trim())];
+      }
+      buttons.push(o);
+    } else if (btn.type === 'PHONE_NUMBER') {
+      const phone = normalizePhone(btn.phone, getSetting('default_country_code'));
+      if (!phone) throw new Error(`Button "${text}": invalid phone number`);
+      buttons.push({ type: 'PHONE_NUMBER', text, phone_number: '+' + phone });
+    } else if (btn.type === 'COPY_CODE') {
+      const ex = String(btn.example || '').trim();
+      if (!ex) throw new Error('Copy-code button: give an example code');
+      buttons.push({ type: 'COPY_CODE', example: ex.slice(0, 15) });
+    }
+  }
+  if (buttons.length > 10) throw new Error('Maximum 10 buttons');
+  if (buttons.length) components.push({ type: 'BUTTONS', buttons });
+
+  const category = ['MARKETING', 'UTILITY'].includes(b.category) ? b.category : 'MARKETING';
+  const language = String(b.language || 'en').trim();
+  let r;
+  try { r = await wa.createTemplate({ name, language, category, components }); }
+  catch (e) { throw new Error(wa.friendly(e.code, e.message)); }
+  db.prepare('INSERT OR REPLACE INTO templates(id,name,language,category,status,parameter_format,components,synced_at) VALUES(?,?,?,?,?,?,?,?)')
+    .run(r.id, name, language, r.category || category, r.status || 'PENDING', 'POSITIONAL', JSON.stringify(components), now());
+  res.json({ ok: true, id: r.id, status: r.status || 'PENDING', name });
+}));
+
+app.delete('/api/templates/:id', ah(async (req, res) => {
+  const t = db.prepare('SELECT * FROM templates WHERE id = ?').get(req.params.id);
+  if (!t) throw Object.assign(new Error('Not found'), { status: 404 });
+  try { await wa.deleteTemplate(t.name, t.id); }
+  catch (e) { throw new Error(wa.friendly(e.code, e.message)); }
+  db.prepare('DELETE FROM templates WHERE name = ?').run(t.name);
+  res.json({ ok: true });
 }));
 
 // =====================================================================
